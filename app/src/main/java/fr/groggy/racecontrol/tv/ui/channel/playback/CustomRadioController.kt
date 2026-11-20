@@ -85,6 +85,9 @@ internal class CustomRadioController(
         private const val CORRECTION_ANCHOR_RANGE_MS = 8_000L
         // After a nudge by hand this session, the acoustic sync only fine-tunes around it
         private const val MANUAL_TRUST_RANGE_MS = 1_500L
+        // A refused lag found this many decisions in a row (each about 20 s of new audio) is accepted
+        private const val REFUSED_ACCEPT_COUNT = 3
+        private const val REFUSED_SAME_LAG_MS = 300L
         // Where the correction starts when nobody has tuned anything yet (typical station latency)
         private const val CORRECTION_DEFAULT_MS = -8_000L
         // Smaller offsets are within what the measurement itself can resolve
@@ -574,6 +577,8 @@ internal class CustomRadioController(
 
     private val decider = RadioAcousticDecider()
     private var manualNudgeThisSession = false
+    private var refusedLagMs: Long? = null
+    private var refusedCount = 0
     /** The acoustic sync's latest finding, shown with the sync status (null: nothing measured yet). */
     private var acousticStatus: String? = null
     private var lastAcousticApplyAtMs = 0L
@@ -612,7 +617,21 @@ internal class CustomRadioController(
         } else {
             corrected in CORRECTION_PLAUSIBLE_MIN_MS..CORRECTION_PLAUSIBLE_MAX_MS
         }
-        if (!plausible) {
+        // The same lag found again and again (2026-11-20: the radio suddenly 8.4 s early, side and mono both
+        // sure, refused for minutes because of an old hand-set anchor): a real jump, not a false match
+        val repeated = !plausible && refusedLagMs != null && abs(lagMs - refusedLagMs!!) <= REFUSED_SAME_LAG_MS
+        refusedCount = if (repeated) refusedCount + 1 else if (!plausible) 1 else 0
+        refusedLagMs = if (!plausible) lagMs else null
+        val acceptJump = !plausible && refusedCount >= REFUSED_ACCEPT_COUNT &&
+            corrected in CORRECTION_PLAUSIBLE_MIN_MS..CORRECTION_PLAUSIBLE_MAX_MS
+        if (acceptJump) {
+            logTelemetry("acoustic_jump_accepted", detail = "lagMs=$lagMs found $refusedCount times in a row")
+            settingsRepository.updateCustomRadioCorrectionAnchorMs(corrected)
+            manualNudgeThisSession = false
+            refusedCount = 0
+            refusedLagMs = null
+        }
+        if (!plausible && !acceptJump) {
             logTelemetry(
                 "acoustic_correction_refused",
                 detail = "lagMs=$lagMs would make correctionMs=$corrected " +
