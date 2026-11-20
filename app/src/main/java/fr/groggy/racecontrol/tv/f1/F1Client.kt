@@ -44,16 +44,15 @@ class F1Client @Inject constructor(
             runCatching {
                 val url = PLAY_URL.format(api, platform, contentId, player) + (if (channelId != null) "&channelId=$channelId" else "")
                 val builder = Request.Builder().url(url).get()
-                    .header("User-Agent", DeviceInfo.userAgent)
-                    .header("Origin", "https://f1tv.formula1.com")
-                    .header("Referer", "https://f1tv.formula1.com/")
-                    .header("x-f1-device-info", DeviceInfo.f1DeviceInfo)
+                    .withF1Identity()
                     .header("ascendonToken", token.toString())
                     .header("entitlementToken", entitlementToken.orEmpty())
                     .header("CD-DeviceType", CD_DEVICE_TYPE)
                     .header("CD-DistributionChannel", CD_DISTRIBUTION_CHANNEL)
                 name?.let { builder.header("x-f1-override-video-stream", it) }
-                val response = builder.build().execute(httpClient).parseJsonBody(viewingResponseJsonAdapter)
+                val http = builder.build().execute(httpClient)
+                F1Identity.recordCookies(http)
+                val response = http.parseJsonBody(viewingResponseJsonAdapter)
                 val r = response.resultObj
                 val tmeKeys = r.tme?.let { describeTme(it) }
                 val tmeUrl = ((r.tme?.get("feeds") as? List<*>)?.firstOrNull() as? Map<*, *>)?.get("url") as? String
@@ -104,7 +103,8 @@ class F1Client @Inject constructor(
 
     companion object {
         private val TAG = F1Client::class.simpleName
-        const val API_KEY = "CWkfako6ppvmpxVOaBwCeGZfiY1Kpi1w"
+        // The user API key the official app (ConfigurationImpl.userApiKey) uses.
+        const val API_KEY = "hcbvo36UEyh3hH54l9H6w6lRVY5OW49z"
         const val PLAY_API_V2 = "2.0"
         const val PLAY_API_V3 = "3.0"
         private const val TV_PLATFORM = "BIG_SCREEN_HLS"
@@ -165,13 +165,14 @@ class F1Client @Inject constructor(
                             "contentId=$contentId channelId=$channelId url=$url"
                     )
 
+                    // The official app sends one fixed identity on every play call (okhttp
+                    // User-Agent, fresh correlation id, stable session id, cookies, device
+                    // info), so the candidate no longer drives the request headers — its
+                    // userAgent/deviceInfo fields remain for logging and the CDN manifest probe.
                     val requestBuilder = Request.Builder()
                         .url(url)
                         .get()
-                        .header("User-Agent", candidate.userAgent)
-                        .header("Origin", "https://f1tv.formula1.com")
-                        .header("Referer", "https://f1tv.formula1.com/")
-                        .header("x-f1-device-info", candidate.deviceInfo)
+                        .withF1Identity()
                         .header("ascendonToken", token.toString())
                         .header("entitlementToken", entitlementToken.orEmpty())
                         .header("CD-DeviceType", CD_DEVICE_TYPE)
@@ -184,7 +185,9 @@ class F1Client @Inject constructor(
                     val request = requestBuilder.build()
 
                     Log.d(TAG, "Executing request to get viewing details for profile=${candidate.profile} api=$playApiVersion platform=${candidate.platform} player=${candidate.player}...")
-                    val response = request.execute(httpClient).parseJsonBody(viewingResponseJsonAdapter)
+                    val http = request.execute(httpClient)
+                    F1Identity.recordCookies(http)
+                    val response = http.parseJsonBody(viewingResponseJsonAdapter)
                     Log.i(
                         TAG,
                         "Received viewing response " +
@@ -318,20 +321,21 @@ class F1Client @Inject constructor(
         cachedEntitlementToken?.takeIf { it.isNotBlank() }?.let { return it }
 
         return try {
+            // The official app's USER_ENTITLEMENT call carries the identity headers plus only
+            // the Ascendon token, a JSON Content-Type and the device type.
             val request = Request.Builder()
                 .url(ENTITLEMENT_URL)
                 .get()
-                .header("User-Agent", DeviceInfo.userAgent)
-                .header("Origin", "https://f1tv.formula1.com")
-                .header("Referer", "https://f1tv.formula1.com/")
-                .header("x-f1-device-info", DeviceInfo.f1DeviceInfo)
+                .withF1Identity()
+                .header("Content-Type", "application/json")
                 .header("ascendonToken", token.toString())
                 .header("CD-DeviceType", CD_DEVICE_TYPE)
-                .header("CD-DistributionChannel", CD_DISTRIBUTION_CHANNEL)
                 .build()
 
             Log.d(TAG, "Loading entitlement token from official TV entitlement endpoint")
-            val response = request.execute(httpClient).parseJsonBody(entitlementResponseJsonAdapter)
+            val http = request.execute(httpClient)
+            F1Identity.recordCookies(http)
+            val response = http.parseJsonBody(entitlementResponseJsonAdapter)
             val entitlementToken = response.token().orEmpty()
             Log.i(TAG, "Entitlement response resultCode=${response.resultCode} tokenPresent=${entitlementToken.isNotBlank()}")
             if (response.resultCode?.uppercase() != "OK" || entitlementToken.isBlank()) {
@@ -397,18 +401,16 @@ class F1Client @Inject constructor(
             val requestBuilder = Request.Builder()
                 .url(url)
                 .get()
-                .header("User-Agent", DeviceInfo.userAgent)
-                .header("Origin", "https://f1tv.formula1.com")
-                .header("Referer", "https://f1tv.formula1.com/")
-                .header("x-f1-device-info", DeviceInfo.f1DeviceInfo)
+                .withF1Identity()
                 .header("ascendonToken", token.toString())
                 .header("entitlementToken", entitlementToken.orEmpty())
                 .header("CD-DeviceType", CD_DEVICE_TYPE)
                 .header("CD-DistributionChannel", CD_DISTRIBUTION_CHANNEL)
             overrideStreamType?.let { requestBuilder.header("x-f1-override-video-stream", it) }
 
-            val response = requestBuilder.build()
-                .execute(httpClient).parseJsonBody(viewingResponseJsonAdapter)
+            val http = requestBuilder.build().execute(httpClient)
+            F1Identity.recordCookies(http)
+            val response = http.parseJsonBody(viewingResponseJsonAdapter)
 
             Log.i(
                 TAG,

@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import fr.groggy.racecontrol.tv.f1.F1Client
+import fr.groggy.racecontrol.tv.f1.F1Identity
 import fr.groggy.racecontrol.tv.f1tv.F1TvViewing
 import fr.groggy.racecontrol.tv.utils.DeviceInfo
 
@@ -113,18 +114,20 @@ object MediaSourceItemFactory {
 
             if (licenseUri != null) {
                 Log.i(TAG, "Configuring Widevine DRM with license URI: $licenseUri multiSession=true")
+                // The official app's license call carries the same identity headers as every other
+                // request (User-Agent, correlation id, session id, cookies) plus the three
+                // licence-specific headers below.
+                val licenseHeaders = mutableMapOf<String, String>()
+                licenseHeaders += F1Identity.baseHeaders(includeDeviceInfo = false)
+                licenseHeaders["x-f1-device-info"] = drmDeviceInfo.ifBlank { DeviceInfo.f1DeviceInfo }
+                licenseHeaders["ascendonToken"] = ascendontoken
+                licenseHeaders["entitlementToken"] = entitlementtoken
                 builder.setDrmConfiguration(
                     MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
                         .setLicenseUri(licenseUri)
                         .setForceDefaultLicenseUri(true)
                         .setMultiSession(true)
-                        .setLicenseRequestHeaders(
-                            mapOf(
-                                "x-f1-device-info" to drmDeviceInfo.ifBlank { DeviceInfo.f1DeviceInfo },
-                                "ascendonToken" to ascendontoken,
-                                "entitlementToken" to entitlementtoken
-                            )
-                        )
+                        .setLicenseRequestHeaders(licenseHeaders)
                         .build()
                 )
             } else if (isDash) {

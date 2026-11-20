@@ -4,6 +4,8 @@ import android.util.Log
 import com.squareup.moshi.JsonAdapter
 import com.squareup.moshi.Moshi
 import fr.groggy.racecontrol.tv.core.InstantPeriod
+import fr.groggy.racecontrol.tv.f1.F1Identity
+import fr.groggy.racecontrol.tv.f1.withF1Identity
 import fr.groggy.racecontrol.tv.utils.http.execute
 import fr.groggy.racecontrol.tv.utils.http.parseJsonBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -32,10 +34,18 @@ class F1TvClient @Inject constructor(
         private const val ROOT_URL = "https://f1tv.formula1.com"
 
         private const val GROUP_ID = 2 //TODO this might need to be migrated to the correct ONE
-        private const val LIST_SEASON = "/2.0/R/%s/WEB_HLS/ALL/PAGE/SEARCH/VOD/F1_TV_Premium_Monthly/$GROUP_ID?filter_objectSubtype=Meeting&filter_season=%s&filter_orderByFom=Y&maxResults=100"
-        private const val LIST_SESSIONS = "/2.0/R/%s/WEB_HLS/ALL/PAGE/SANDWICH/F1_TV_Premium_Monthly/$GROUP_ID?meetingId=%s&title=weekend-sessions"
-        private const val LIST_FUTURE_SESSIONS = "/2.0/R/%s/WEB_HLS/ALL/PAGE/1350/F1_TV_Premium_Monthly/$GROUP_ID"
-        private const val LIST_CHANNELS = "/3.0/R/%s/WEB_HLS/ALL/CONTENT/VIDEO/%s/F1_TV_Premium_Monthly/$GROUP_ID"
+
+        // The platform path segment the official TV app sends in every feed URL
+        // (RequestFactory.getDeviceType: TV device -> BIG_SCREEN_HLS).
+        private const val PLATFORM = "BIG_SCREEN_HLS"
+
+        // The device type for Android TV in the official app.
+        private const val CD_DEVICE_TYPE = "49"
+
+        private const val LIST_SEASON = "/2.0/R/%s/$PLATFORM/ALL/PAGE/SEARCH/VOD/F1_TV_Premium_Monthly/$GROUP_ID?filter_objectSubtype=Meeting&filter_season=%s&filter_orderByFom=Y&maxResults=100"
+        private const val LIST_SESSIONS = "/2.0/R/%s/$PLATFORM/ALL/PAGE/SANDWICH/F1_TV_Premium_Monthly/$GROUP_ID?meetingId=%s&title=weekend-sessions"
+        private const val LIST_FUTURE_SESSIONS = "/2.0/R/%s/$PLATFORM/ALL/PAGE/1350/F1_TV_Premium_Monthly/$GROUP_ID"
+        private const val LIST_CHANNELS = "/3.0/R/%s/$PLATFORM/ALL/CONTENT/VIDEO/%s/F1_TV_Premium_Monthly/$GROUP_ID"
         private const val PICTURE_URL = "$ROOT_URL/image-resizer/image/%s?w=$MAIN_IMAGE_WIDTH&h=$MAIN_IMAGE_HEIGHT&o=L&q=HI"
         private const val LARGE_PICTURE_URL = "$ROOT_URL/image-resizer/image/%s?w=1920&h=1080&o=L&q=HI"
     }
@@ -277,8 +287,13 @@ class F1TvClient @Inject constructor(
         val request = Request.Builder()
             .url("$ROOT_URL$apiUrl")
             .get()
+            .withF1Identity()
+            .header("CD-DeviceType", CD_DEVICE_TYPE)
+            .header("Content-Type", "application/json")
             .build()
-        return request.execute(httpClient).parseJsonBody(jsonAdapter)
+        val response = request.execute(httpClient)
+        F1Identity.recordCookies(response)
+        return response.parseJsonBody(jsonAdapter)
     }
 
     /**
