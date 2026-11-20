@@ -23,6 +23,75 @@ class F1Client @Inject constructor(
     private val uhdDiscovery: UhdStreamDiscovery
 ) {
 
+    @Volatile private var streamTypeProbeDone = false
+
+    /**
+     * Diagnostic (-Pf1.liveWidevineUhdTest): asks F1 for every stream type name the official app knows, on
+     * several platforms and both player identities, and checks what each manifest really is. Logs no URLs
+     * or tokens: only the type F1 answered with, DRM, HTTP status, encryption and the largest picture.
+     */
+    private suspend fun probeStreamTypes(channelId: String?, contentId: String, token: JWT, entitlementToken: String?) {
+        val names = listOf(
+            null, "MULTICMAF", "MULTICMAFWV",
+            "HDR_UHD_CMAFWV", "HDR_UHD_DASHWV", "SDR_HD_DASHWV"
+        )
+        val routes = listOf(
+            Triple(PLAY_API_V3, TV_PLATFORM, TILED_MEDIA_PLAYER),
+            Triple(PLAY_API_V3, TV_PLATFORM, BITMOVIN_PLAYER)
+        )
+        for ((api, platform, player) in routes) for (name in names) {
+            val tag = "PROBE $platform/$player override=${name ?: "-"}"
+            runCatching {
+                val url = PLAY_URL.format(api, platform, contentId, player) + (if (channelId != null) "&channelId=$channelId" else "")
+                val builder = Request.Builder().url(url).get()
+                    .header("User-Agent", DeviceInfo.userAgent)
+                    .header("Origin", "https://f1tv.formula1.com")
+                    .header("Referer", "https://f1tv.formula1.com/")
+                    .header("x-f1-device-info", DeviceInfo.f1DeviceInfo)
+                    .header("ascendonToken", token.toString())
+                    .header("entitlementToken", entitlementToken.orEmpty())
+                    .header("CD-DeviceType", CD_DEVICE_TYPE)
+                    .header("CD-DistributionChannel", CD_DISTRIBUTION_CHANNEL)
+                name?.let { builder.header("x-f1-override-video-stream", it) }
+                val response = builder.build().execute(httpClient).parseJsonBody(viewingResponseJsonAdapter)
+                val r = response.resultObj
+                val tmeKeys = r.tme?.let { describeTme(it) }
+                val tmeUrl = ((r.tme?.get("feeds") as? List<*>)?.firstOrNull() as? Map<*, *>)?.get("url") as? String
+                val manifest = r.url?.takeIf { it.isNotBlank() }?.let { checkManifest(it) }
+                    ?: tmeUrl?.let { "tme " + checkManifest(it) } ?: "no url"
+                Log.i(TAG, "$tag -> result=${response.resultCode} type=${r.streamType} drm=${r.drmType} " +
+                    "la=${r.laURL?.let { android.net.Uri.parse(it).let { u -> u.host + u.path + " q=" + u.queryParameterNames } }} tme=${tmeKeys ?: "-"} manifest[$manifest]")
+            }.onFailure { Log.i(TAG, "$tag -> failed: ${it.javaClass.simpleName} ${it.message?.take(120)}") }
+        }
+    }
+
+    private fun describeTme(tme: Map<String, Any?>, depth: Int = 0): String =
+        tme.entries.joinToString(",", "{", "}") { (k, v) ->
+            when {
+                v is Map<*, *> && depth < 3 -> k + "=" + describeTme(v.entries.associate { it.key.toString() to it.value }, depth + 1)
+                v is List<*> -> "$k=list(${v.size})" + ((v.firstOrNull() as? Map<*, *>)?.let { m ->
+                    describeTme(m.entries.associate { it.key.toString() to it.value }, depth + 1) } ?: "").take(60)
+                v is String && (v.startsWith("http") || v.length > 60) -> "$k=<${v.length}>"
+                else -> "$k=$v"
+            }
+        }
+
+    private suspend fun checkManifest(url: String): String = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching {
+        val request = Request.Builder().url(url)
+            .header("User-Agent", DeviceInfo.userAgent)
+            .header("Origin", "https://f1tv.formula1.com")
+            .header("Referer", "https://f1tv.formula1.com/")
+            .build()
+        httpClient.newCall(request).execute().use { resp ->
+            val text = resp.body?.string().orEmpty().take(400_000)
+            val kind = when { text.trimStart().startsWith("#EXTM3U") -> "hls"; text.contains("<MPD") -> "dash"; else -> "other" }
+            val heights = Regex("""(?:RESOLUTION=\d+x|height=")(\d+)""").findAll(text).map { it.groupValues[1].toInt() }.toList()
+            val encrypted = Regex("""METHOD=(?!NONE)|ContentProtection|SESSION-KEY""").containsMatchIn(text)
+            val ranges = Regex("""VIDEO-RANGE=(\w+)""").findAll(text).map { it.groupValues[1] }.toSet()
+            "http=${resp.code} $kind len=${text.length} maxH=${heights.maxOrNull()} enc=$encrypted ranges=$ranges"
+        }
+    }.getOrElse { "error ${it.javaClass.simpleName}" } }
+
     private data class PlayRequestCandidate(
         val playApiVersion: String,
         val platform: String,
@@ -75,6 +144,10 @@ class F1Client @Inject constructor(
         var lastError: Exception? = null
         var fallbackViewing: F1TvViewing? = null
         val entitlementToken = loadEntitlementToken(token)
+        if (fr.groggy.racecontrol.tv.BuildConfig.LIVE_WIDEVINE_UHD_TEST && !streamTypeProbeDone) {
+            streamTypeProbeDone = true
+            probeStreamTypes(channelId, contentId, token, entitlementToken)
+        }
         for (candidate in requestedCandidates(requestedStreamType, preferHdrManifest, clearUhdOnly)) {
             for (playApiVersion in requestedPlayApiVersions()) {
                 if (playApiVersion != candidate.playApiVersion) {
