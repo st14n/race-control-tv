@@ -84,6 +84,12 @@ android {
         buildConfigField("long", "TOKEN_REFRESH_INTERVAL_MS", "${tokenRefreshIntervalMs}L")
         buildConfigField("String", "CUSTOM_RADIO_URL",
             "\"${customRadioUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        // Diagnostics, off in every normal build: -Pf1.pcmDump=true writes the audio the radio sync sees to
+        // files; -Pf1.liveWidevineUhdTest=true tries the Widevine 4K stream live at the software key level
+        buildConfigField("boolean", "PCM_DUMP",
+            "${(project.findProperty("f1.pcmDump") as String?)?.toBoolean() == true}")
+        buildConfigField("boolean", "LIVE_WIDEVINE_UHD_TEST",
+            "${(project.findProperty("f1.liveWidevineUhdTest") as String?)?.toBoolean() == true}")
         // Which release APK this build updates to (see update/UpdateChecker.kt)
         buildConfigField("String", "UPDATE_VARIANT",
             "\"${if (customRadioUrl.isNotBlank()) "radio" else "standard"}\"")

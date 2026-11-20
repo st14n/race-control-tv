@@ -73,7 +73,7 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
         private const val ARG_SEASON_YEAR = "fr.groggy.racecontrol.tv.ui.channel.playback.ARG_SEASON_YEAR"
         private const val ARG_START_POSITION_MS = "fr.groggy.racecontrol.tv.ui.channel.playback.ARG_START_POSITION_MS"
         // DIAGNOSTIC (2026-08-23): see createMediaSource. Off by default.
-        private const val FORCE_WIDEVINE_L3_VALIDATION_DIAGNOSTIC = false
+        private val FORCE_WIDEVINE_L3_VALIDATION_DIAGNOSTIC = fr.groggy.racecontrol.tv.BuildConfig.LIVE_WIDEVINE_UHD_TEST
         // DIAGNOSTIC (2026-10-11): route the standard (SDR / UHD DASH) path through
         // KeyStatusLoggingDrmSessionManagerProvider so the Widevine app_info is rewritten
         // to the official F1 TV identity AND the raw license request/response (including
@@ -383,7 +383,9 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
             // fallback and their encryption layouts can be compared directly.
             enableCryptoDiagnostics = false,
             // The fingerprints (two FFTs every 20 ms) are only for the radio's acoustic sync
-            audioBufferSink = if (radioMayPlay(settings)) mainAudioFeatures else null,
+            audioBufferSink = if (radioMayPlay(settings)) {
+                if (PcmDump.ENABLED) PcmDump(requireContext(), "f1", mainAudioFeatures) else mainAudioFeatures
+            } else null,
             decodeAudioToPcm = radioMayPlay(settings),
             toneMapProtectedContent = viewing?.let { !isClearUhd(it) } ?: true
         )
@@ -861,7 +863,7 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
             if (FORCE_WIDEVINE_L3_VALIDATION_DIAGNOSTIC) {
                 Log.i(TAG, "DIAGNOSTIC: forcing Widevine L3 on standard playback path")
                 factory.setDrmSessionManagerProvider(
-                    ForceWidevineL3DrmSessionManagerProvider(httpDataSourceFactory)
+                    KeyStatusLoggingDrmSessionManagerProvider(httpDataSourceFactory, forceL3 = true)
                 )
             } else if (LOG_KEY_RESPONSE_STANDARD_PATH) {
                 Log.i(
@@ -889,7 +891,7 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
             if (FORCE_WIDEVINE_L3_VALIDATION_DIAGNOSTIC) {
                 Log.i(TAG, "DIAGNOSTIC: forcing Widevine L3 on standard playback path (HLS)")
                 hlsFactory.setDrmSessionManagerProvider(
-                    ForceWidevineL3DrmSessionManagerProvider(httpDataSourceFactory)
+                    KeyStatusLoggingDrmSessionManagerProvider(httpDataSourceFactory, forceL3 = true)
                 )
             } else if (LOG_KEY_RESPONSE_STANDARD_PATH) {
                 Log.i(

@@ -83,6 +83,8 @@ internal class CustomRadioController(
         private const val CORRECTION_PLAUSIBLE_MIN_MS = -20_000L
         private const val CORRECTION_PLAUSIBLE_MAX_MS = 5_000L
         private const val CORRECTION_ANCHOR_RANGE_MS = 8_000L
+        // After a nudge by hand this session, the acoustic sync only fine-tunes around it
+        private const val MANUAL_TRUST_RANGE_MS = 1_500L
         // Where the correction starts when nobody has tuned anything yet (typical station latency)
         private const val CORRECTION_DEFAULT_MS = -8_000L
         // Smaller offsets are within what the measurement itself can resolve
@@ -304,7 +306,7 @@ internal class CustomRadioController(
                 userAgent = CUSTOM_RADIO_USER_AGENT,
                 initialAudioDelayMs = offsetMs,
                 initialVolume = RADIO_PLAYBACK_VOLUME,
-                audioBufferSink = radioAudioFeatures,
+                audioBufferSink = if (PcmDump.ENABLED) PcmDump(fragment.requireContext(), "radio", radioAudioFeatures) else radioAudioFeatures,
                 onStarted = {
                     if (!isCurrentAttempt(currentAttemptId)) return@createCustomRadioEngine
                     startedAtElapsedMs = SystemClock.elapsedRealtime()
@@ -463,9 +465,13 @@ internal class CustomRadioController(
             setOffset(offsetMs + deltaMs)
             return
         }
-        if (acousticSync && !acousticSuspendedByUser) {
-            acousticSuspendedByUser = true
-            logTelemetry("acoustic_sync_suspended", detail = "manual nudge deltaMs=$deltaMs")
+        // A nudge by hand is the new starting point, not the end of the acoustic sync: it keeps measuring
+        // and may still fine-tune, but only close to what was set by hand (MANUAL_TRUST_RANGE_MS)
+        if (acousticSync) {
+            manualNudgeThisSession = true
+            decider.reset()
+            acousticStatus = null
+            logTelemetry("acoustic_restarted", detail = "manual nudge deltaMs=$deltaMs")
         }
         autoSyncCorrectionMs = (autoSyncCorrectionMs + deltaMs)
             .coerceIn(-CUSTOM_RADIO_MAX_AUTO_SYNC_CORRECTION_MS, CUSTOM_RADIO_MAX_AUTO_SYNC_CORRECTION_MS)
@@ -567,6 +573,9 @@ internal class CustomRadioController(
     }
 
     private val decider = RadioAcousticDecider()
+    private var manualNudgeThisSession = false
+    /** The acoustic sync's latest finding, shown with the sync status (null: nothing measured yet). */
+    private var acousticStatus: String? = null
     private var lastAcousticApplyAtMs = 0L
 
     private fun onAcousticEstimate(
@@ -579,11 +588,19 @@ internal class CustomRadioController(
         val now = SystemClock.elapsedRealtime()
         val decision = decider.add(sideEstimate, monoEstimate)
         logTelemetry("acoustic_estimate", detail = decider.lastSummary)
-        if (decision == null) return
+        if (decision == null) {
+            if (acousticStatus == null) {
+                acousticStatus = fragment.getString(R.string.custom_radio_acoustic_measuring)
+                host.refreshRadioOverlay()
+            }
+            return
+        }
         val lagMs = decision.lagMs
         if (abs(lagMs) < ACOUSTIC_DEADBAND_MS) {
             decider.reset()
             logTelemetry("acoustic_in_sync", detail = "source=${decision.source} lagMs=$lagMs")
+            acousticStatus = fragment.getString(R.string.custom_radio_acoustic_in_sync)
+            host.refreshRadioOverlay()
             return
         }
         if (now - lastAcousticApplyAtMs < ACOUSTIC_MIN_APPLY_INTERVAL_MS) return
@@ -591,7 +608,7 @@ internal class CustomRadioController(
         val corrected = autoSyncCorrectionMs - lagMs
         val anchor = settingsRepository.getCustomRadioCorrectionAnchorMs()
         val plausible = if (anchor != null) {
-            abs(corrected - anchor) <= CORRECTION_ANCHOR_RANGE_MS
+            abs(corrected - anchor) <= if (manualNudgeThisSession) MANUAL_TRUST_RANGE_MS else CORRECTION_ANCHOR_RANGE_MS
         } else {
             corrected in CORRECTION_PLAUSIBLE_MIN_MS..CORRECTION_PLAUSIBLE_MAX_MS
         }
@@ -606,6 +623,10 @@ internal class CustomRadioController(
         }
         lastAcousticApplyAtMs = now
         decider.reset()
+        acousticStatus = fragment.getString(
+            R.string.custom_radio_acoustic_corrected,
+            String.format(Locale.getDefault(), "%+.1f s", -lagMs / 1000.0)
+        )
         autoSyncCorrectionMs = corrected
         settingsRepository.updateCustomRadioAutoSyncCorrection(autoSyncCorrectionMs)
         logTelemetry(
@@ -863,7 +884,7 @@ internal class CustomRadioController(
     }
 
     /** What the quick radio buttons in the player show: the delay and, with auto-sync, the correction. */
-    fun syncStatus(): String = syncDialogTitle()
+    fun syncStatus(): String = listOfNotNull(syncDialogTitle(), acousticStatus).joinToString(" · ")
 
     private fun syncDialogTitle(): String {
         if (!autoSync) {

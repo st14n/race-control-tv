@@ -271,7 +271,10 @@ internal object RadioAcousticCorrelator {
         }
     }
 
-    private const val WINDOW_MS = 30_000L
+    // 15 s: on the live recording of 2026-11-20 (Grand Prix Radio, Las Vegas FP1) even 10 s windows found the
+    // right lag on the side signal every time (score 0.25-0.7, peak ratio 1.6-5); 30 s only made the first
+    // measurement wait almost a minute
+    private const val WINDOW_MS = 15_000L
     const val MAX_LAG_MS = 10_000L
     // Leave the newest audio out: it may not have been heard yet
     private const val END_MARGIN_MS = 2_000L
@@ -513,7 +516,9 @@ internal class RadioAcousticDecider {
     }
 
     companion object {
-        const val MIN_COUNT = 8
+        // Four 15 s curves (about a minute of audio together) instead of eight: the first correction comes
+        // some 45 s after the radio starts instead of 95 s
+        const val MIN_COUNT = 4
         private const val SIDE_MIN_SCORE = 0.18
         private const val MONO_MIN_SCORE = 0.14
         private const val MIN_RATIO = 1.8

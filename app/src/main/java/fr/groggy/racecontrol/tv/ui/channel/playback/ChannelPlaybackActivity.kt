@@ -1,5 +1,7 @@
 package fr.groggy.racecontrol.tv.ui.channel.playback
 
+import fr.groggy.racecontrol.tv.BuildConfig
+
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -229,7 +231,7 @@ class ChannelPlaybackActivity : FragmentActivity(R.layout.activity_channel_playb
         try {
             var viewing = viewingService.getViewing(
                 channelId, contentId, streamType, preferHdrManifest,
-                clearUhdOnly = ChannelPlaybackFragment.findIsLiveSession(this)
+                clearUhdOnly = ChannelPlaybackFragment.findIsLiveSession(this) && !BuildConfig.LIVE_WIDEVINE_UHD_TEST
             )
             Log.i(
                 TAG,

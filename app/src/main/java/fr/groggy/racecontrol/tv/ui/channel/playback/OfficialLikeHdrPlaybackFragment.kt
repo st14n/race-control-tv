@@ -636,7 +636,7 @@ class OfficialLikeHdrPlaybackFragment : VideoSupportFragment(), Player.Listener 
             // that "proved" the fault is below all decoders -- is invalid.
             if (FORCE_WIDEVINE_L3_DIAGNOSTIC) {
                 factory.setDrmSessionManagerProvider(
-                    ForceWidevineL3DrmSessionManagerProvider(httpDataSourceFactory)
+                    KeyStatusLoggingDrmSessionManagerProvider(httpDataSourceFactory, forceL3 = true)
                 )
             } else if (LOG_CDM_KEY_STATUS_DIAGNOSTIC) {
                 factory.setDrmSessionManagerProvider(
@@ -654,7 +654,7 @@ class OfficialLikeHdrPlaybackFragment : VideoSupportFragment(), Player.Listener 
             // on the TME path can only be judged by eye.
             if (FORCE_WIDEVINE_L3_DIAGNOSTIC) {
                 hlsFactory.setDrmSessionManagerProvider(
-                    ForceWidevineL3DrmSessionManagerProvider(httpDataSourceFactory)
+                    KeyStatusLoggingDrmSessionManagerProvider(httpDataSourceFactory, forceL3 = true)
                 )
             } else if (LOG_CDM_KEY_STATUS_DIAGNOSTIC) {
                 hlsFactory.setDrmSessionManagerProvider(
@@ -903,7 +903,8 @@ class OfficialLikeHdrPlaybackFragment : VideoSupportFragment(), Player.Listener 
         // protected output buffer and the zero-filled result composites as uniform
         // green. Dropping to L3 uses the key at the level actually granted, on a
         // non-secure decoder that can decrypt into ordinary buffers.
-        private const val FORCE_WIDEVINE_L3_DIAGNOSTIC = false
+        // The live Widevine 4K test: the software key level F1 grants this app, with the licence logged
+        private val FORCE_WIDEVINE_L3_DIAGNOSTIC = fr.groggy.racecontrol.tv.BuildConfig.LIVE_WIDEVINE_UHD_TEST
         // DIAGNOSTIC (2026-08-22): force this Format.id instead of normal ABR
         // selection. See applyForcedTrackOverrideIfNeeded. Set to null to
         // disable and restore normal highest-bitrate selection.
