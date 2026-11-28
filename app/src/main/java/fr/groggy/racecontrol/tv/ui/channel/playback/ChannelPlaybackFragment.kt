@@ -64,6 +64,23 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
         private const val UHD_TONE_MAPPING_FIRST_FRAME_TIMEOUT_MS = 5_000L
         private const val UHD_HDR_PRESENTATION_FRAME_RATE = 50f
         private const val DISPLAY_MODE_REFRESH_TOLERANCE = 0.25f
+        // Live streams: how far behind the live edge to start (a little buffer headroom),
+        // and how to find out when the live window length is known.
+        private const val LIVE_EDGE_SEEK_OFFSET_MS = 3_000L
+        private const val LIVE_EDGE_MIN_DURATION_MS = 10_000L
+        private const val LIVE_EDGE_SEEK_INITIAL_DELAY_MS = 1_500L
+        private const val LIVE_EDGE_SEEK_POLL_MS = 500L
+        private const val LIVE_EDGE_SEEK_MAX_POLLS = 120
+        // A live window slides: its length grows in real time, so observed growth within a
+        // few seconds proves the stream is live. A bounded replay window (finished session)
+        // keeps a static length — seeking to its edge lands at the end (→ ENDED), so for
+        // those the seek is skipped. Once the live edge is reached, retrack keeps the player
+        // at the edge as long as the window keeps sliding.
+        private const val LIVE_EDGE_GROWTH_CONFIRM_MS = 1_500L
+        private const val LIVE_EDGE_BOUND_DECIDE_MS = 5_000L
+        private const val LIVE_EDGE_RETRACK_MS = 10_000L
+        private const val LIVE_EDGE_BEHIND_LIMIT_MS = 20_000L
+        private const val LIVE_EDGE_SEEK_MATCH_TOLERANCE_MS = 2_000L
 
         private const val ARG_VIEWING = "fr.groggy.racecontrol.tv.ui.channel.playback.ARG_VIEWING"
         private const val ARG_SESSION_ID = "fr.groggy.racecontrol.tv.ui.channel.playback.ARG_SESSION_ID"
@@ -190,6 +207,13 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
     /** Where a replay was when its surface went away (-1: nothing to resume). */
     private var resumeAfterSurfaceLossMs = -1L
     private var intentStartPositionUsed = false
+    // A live stream starts at the head of the live window; the jump to the live edge is applied
+    // once the window length is known (null: nothing pending). After the jump, the retrack loop
+    // keeps the player at the edge for as long as the window keeps sliding.
+    private var liveEdgeSeekRunnable: Runnable? = null
+    private var liveEdgeRetrackRunnable: Runnable? = null
+    private var liveEdgeLastSeekTargetMs = -1L
+    private var liveEdgeRetracking = false
     private var boundPlaybackSurfaceView: SurfaceView? = null
     private var boundPlaybackSurfaceHolder: SurfaceHolder? = null
     private var boundDirectSurfaceView: SurfaceView? = null
@@ -571,6 +595,7 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
         hasRenderedFirstFrameForCurrentSource = false
         cancelStartupBufferingWatchdog()
         cancelToneMappingFirstFrameWatchdog()
+        cancelPendingLiveEdgeSeek()
         Log.i(
             TAG,
             "preparePlayer: " +
@@ -669,11 +694,124 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
             player.prepare()
             scheduleStartupBufferingWatchdog("prepare")
             scheduleToneMappingFirstFrameWatchdog("prepare")
+            if (startPositionMs <= 0L) {
+                scheduleLiveEdgeSeekIfLive()
+            }
             Log.d(TAG, "Player prepared")
         } catch (e: Exception) {
             Log.e(TAG, "Error preparing player", e)
             (activity as? ChannelPlaybackActivity)?.playerError()
         }
+    }
+
+    /**
+     * Media3 starts a stream at the head of the window (the oldest content F1 still serves),
+     * not at the live edge. On a live session that backlog can be the whole session so far,
+     * and the secure 4K decoder cannot present it in real time: the codec input queue
+     * saturates and playback freezes at the window's end.
+     *
+     * A live window slides — its length grows in real time — while a bounded replay window
+     * (a finished session) keeps a static length. So: watch the duration for a few seconds;
+     * observed growth proves the stream is live, then jump to just behind the live edge and
+     * keep retracking it, and a static length means play from where the app left off with no
+     * seek at all (seeking a static window's edge would land at the end → ENDED). The render
+     * clock re-anchors to the first frame after the seek, so presentation lands on the wall
+     * clock immediately.
+     */
+    private fun scheduleLiveEdgeSeekIfLive() {
+        if (liveEdgeSeekRunnable != null) return
+        if (!ChannelPlaybackFragment.findIsLiveSession(requireActivity())) return
+        val runnable = object : Runnable {
+            private var polls = 0
+            private var firstKnownDurationMs = -1L
+            override fun run() {
+                if (liveEdgeSeekRunnable !== this) return
+                polls++
+                val activePlayer = _player
+                if (!isAdded || activePlayer == null) {
+                    liveEdgeSeekRunnable = null
+                    return
+                }
+                val durationMs = activePlayer.duration
+                if (durationMs < LIVE_EDGE_MIN_DURATION_MS) {
+                    if (polls >= LIVE_EDGE_SEEK_MAX_POLLS) {
+                        Log.w(TAG, "Live edge seek: window length never known (durationMs=$durationMs); starting from the window head")
+                        liveEdgeSeekRunnable = null
+                        return
+                    }
+                    overlayAutoCloseHandler.postDelayed(this, LIVE_EDGE_SEEK_POLL_MS)
+                    return
+                }
+                if (firstKnownDurationMs < 0L) firstKnownDurationMs = durationMs
+                val growthMs = durationMs - firstKnownDurationMs
+                if (growthMs >= LIVE_EDGE_GROWTH_CONFIRM_MS) {
+                    liveEdgeSeekRunnable = null
+                    seekToLiveEdge(activePlayer, "window is sliding (grew ${growthMs}ms)")
+                    startLiveEdgeRetracking()
+                    return
+                }
+                if (polls * LIVE_EDGE_SEEK_POLL_MS >= LIVE_EDGE_BOUND_DECIDE_MS) {
+                    Log.i(
+                        TAG,
+                        "Live-flagged session but the window is bounded " +
+                            "(durationMs=$durationMs, no growth in ${LIVE_EDGE_BOUND_DECIDE_MS}ms); not seeking to the edge"
+                    )
+                    liveEdgeSeekRunnable = null
+                    return
+                }
+                overlayAutoCloseHandler.postDelayed(this, LIVE_EDGE_SEEK_POLL_MS)
+            }
+        }
+        liveEdgeSeekRunnable = runnable
+        overlayAutoCloseHandler.postDelayed(runnable, LIVE_EDGE_SEEK_INITIAL_DELAY_MS)
+    }
+
+    /**
+     * Seek to just behind the live edge. The DASH manifest refetch lags the true edge by up
+     * to a couple of seconds, so the 3 s offset already includes that headroom.
+     */
+    private fun seekToLiveEdge(player: Player, reason: String) {
+        val targetMs = (player.duration - LIVE_EDGE_SEEK_OFFSET_MS).coerceAtLeast(0L)
+        liveEdgeLastSeekTargetMs = targetMs
+        Log.i(
+            TAG,
+            "Live session: $reason — jumping to the live edge " +
+                "windowMs=${player.duration} targetMs=$targetMs currentMs=${player.currentPosition}"
+        )
+        player.seekTo(targetMs)
+    }
+
+    private fun startLiveEdgeRetracking() {
+        if (liveEdgeRetrackRunnable != null) return
+        liveEdgeRetracking = true
+        val runnable = object : Runnable {
+            override fun run() {
+                if (liveEdgeRetrackRunnable !== this) return
+                val activePlayer = _player
+                if (!isAdded || activePlayer == null || !liveEdgeRetracking) {
+                    liveEdgeRetrackRunnable = null
+                    return
+                }
+                if (activePlayer.playbackState != Player.STATE_ENDED) {
+                    val behindMs = activePlayer.duration - activePlayer.currentPosition
+                    if (behindMs > LIVE_EDGE_BEHIND_LIMIT_MS) {
+                        seekToLiveEdge(activePlayer, "fell behind the live edge by ${behindMs}ms")
+                    }
+                }
+                overlayAutoCloseHandler.postDelayed(this, LIVE_EDGE_RETRACK_MS)
+            }
+        }
+        liveEdgeRetrackRunnable = runnable
+        overlayAutoCloseHandler.postDelayed(runnable, LIVE_EDGE_RETRACK_MS)
+    }
+
+    private fun cancelPendingLiveEdgeSeek() {
+        liveEdgeSeekRunnable?.let { overlayAutoCloseHandler.removeCallbacks(it) }
+        liveEdgeSeekRunnable = null
+        liveEdgeRetrackRunnable?.let { overlayAutoCloseHandler.removeCallbacks(it) }
+        liveEdgeRetrackRunnable = null
+        liveEdgeLastSeekTargetMs = -1L
+        liveEdgeRetracking = false
     }
 
     private fun configurePlaybackVideoSurface(root: View? = view, source: String): SurfaceView? {
@@ -684,11 +822,23 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
         }
         playbackSurfaceView.keepScreenOn = true
         playbackSurfaceView.setSecure(true)
-        playbackSurfaceView.setZOrderOnTop(false)
+        val topmostPlane = (currentViewing ?: findViewing(this))
+            ?.let { looksLikeHdrUhdWidevine(it) } == true
+        // The 4K HLG stream decodes into protected (HW_SECURE) BT.2020 10-bit buffers. In
+        // punch-hole mode the video layer sits BELOW the app window, and the MediaTek HWC
+        // refuses to put a protected layer on its dedicated video pipe when a non-secure
+        // layer is above it — it device-composites the buffer through the GPU instead.
+        // The GPU cannot read a protected buffer (→ uniform green picture) and the 4K
+        // HLG→SDR 10-bit conversion is slow enough to back up the output queue, jam the
+        // decoder input, and stall playback after a few minutes. Making the video plane
+        // topmost leaves nothing above it, so HWC composites the protected buffer
+        // directly on the protected video pipe: correct HLG rendering at 1:1 with no
+        // GPU involvement.
+        playbackSurfaceView.setZOrderOnTop(topmostPlane)
         playbackSurfaceView.setZOrderMediaOverlay(false)
-        // Keep the video plane vanilla after setSecure(true). The official TV path does not
-        // force PixelFormat or SurfaceControl dataspace; those overrides break the MediaTek
-        // secure YUV/HDR handoff and can produce the green video plane.
+        // Keep the video plane vanilla otherwise: no forced PixelFormat or SurfaceControl
+        // dataspace; those overrides break the MediaTek secure YUV/HDR handoff and can
+        // produce the green video plane.
         boundPlaybackSurfaceView = playbackSurfaceView
         ensurePlaybackSurfaceHolderCallback(playbackSurfaceView)
         val path = if (shouldUseProtectedHlgGraph()) {
@@ -700,7 +850,7 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
             TAG,
             "Configured $path for playback " +
                 "source=$source view=${System.identityHashCode(playbackSurfaceView)} " +
-                "surfaceSecure=true"
+                "surfaceSecure=true zOrderOnTop=$topmostPlane"
         )
         return playbackSurfaceView
     }
@@ -1179,6 +1329,23 @@ class ChannelPlaybackFragment : VideoSupportFragment(), Player.Listener {
     ) {
         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
             customRadio.onMainPlayerSeek()
+            // A seek away from the live edge is a deliberate user action (rewinding inside
+            // the session window); stop pulling the player back to the edge from that point on.
+            if (liveEdgeRetracking) {
+                val targetMs = liveEdgeLastSeekTargetMs
+                if (targetMs >= 0L &&
+                    kotlin.math.abs(newPosition.positionMs - targetMs) > LIVE_EDGE_SEEK_MATCH_TOLERANCE_MS
+                ) {
+                    Log.i(
+                        TAG,
+                        "User seek away from the live edge (position=${newPosition.positionMs} " +
+                            "edgeTarget=$targetMs); stopping live edge retrack"
+                    )
+                    liveEdgeRetracking = false
+                    liveEdgeRetrackRunnable?.let { overlayAutoCloseHandler.removeCallbacks(it) }
+                    liveEdgeRetrackRunnable = null
+                }
+            }
         }
     }
 

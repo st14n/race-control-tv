@@ -20,7 +20,7 @@ object DeviceInfo {
     private const val SPOOFED_ANDROID_RELEASE = "14"
     private const val SPOOFED_BUILD_ID = "UTTK.250729.004"
     private const val SPOOFED_F1_DEVICE_INFO_MODEL = "kirkwood"
-    private const val SPOOFED_APP_VERSION = "30482001"
+    private const val SPOOFED_APP_VERSION = "30510001"
     private const val SPOOFED_PLAYER_VERSION = "3.112.0"
 
     // The identity 1.0.2 sent (4K replays play on more TVs with it than with the Streamer one)
@@ -76,11 +76,11 @@ object DeviceInfo {
      *
      * Uses the key schema observed in the official F1TV Android TV app:
      *   device=android_tv;screen=bigscreen;os=android;model=<model>;
-     *   osVersion=34;appVersion=30482001;playerVersion=3.112.0;tms=1;
+     *   osVersion=34;appVersion=30510001;playerVersion=3.112.0;tms=1;
      *
      * The spoofed model mirrors the official UHD-supported Google/kirkwood identity
-     * for Google TV Streamer. appVersion / playerVersion stay aligned with the last
-     * known-working Android TV release from the same thread.
+     * for Google TV Streamer. appVersion / playerVersion stay aligned with the latest
+     * official Android TV release (30510001, Nov 2026).
      */
     val f1DeviceInfo: String
         get() = if (legacy) legacyF1DeviceInfo else currentF1DeviceInfo

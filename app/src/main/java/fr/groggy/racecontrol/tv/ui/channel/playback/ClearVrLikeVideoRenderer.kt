@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaCrypto
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import android.view.Surface
@@ -60,12 +61,18 @@ class ClearVrLikeVideoRenderer(
     // separate native wall-clock render timestamp, so anchor that absolute PTS
     // to the first decoded frame instead of subtracting positionUs directly.
     private var renderPtsAnchorUs: Long? = null
-    private var renderTimeAnchorNs: Long = 0L
+    private var renderTimeAnchorUs: Long = 0L
     private var renderCallCount = 0L
     private var positionResetCount = 0L
     private var enabledCount = 0L
     private var queuedSampleCount = 0L
     private var inputBufferUnavailableCount = 0L
+    // Sustained input starvation: the decoder stopped consuming input because its output
+    // is jammed. After a long enough streak the MediaTek driver corrupts its work tracking
+    // ("C2MtkVdec: Unknown output workId") and self-flushes, discarding everything in
+    // flight. Detect the jam early and re-sync with a flush of the same codec instance.
+    private var inputUnavailableStreak = 0L
+    private var inputStarvedSinceUs: Long? = null
 
     override fun getName(): String = "ClearVrLikeVideoRenderer"
 
@@ -151,7 +158,9 @@ class ClearVrLikeVideoRenderer(
         pendingSample = false
         pendingEndOfStream = false
         renderPtsAnchorUs = null
-        renderTimeAnchorNs = 0L
+        renderTimeAnchorUs = 0L
+        inputUnavailableStreak = 0L
+        inputStarvedSinceUs = null
         codec?.flush()
     }
 
@@ -320,18 +329,54 @@ class ClearVrLikeVideoRenderer(
         // but it was configured as if the coded canvas were only 640x360.
         val codecWidth = (format.decodedWidth.takeIf { it > 0 } ?: format.width)
             .coerceAtLeast(MIN_INITIAL_CODEC_WIDTH)
-        val codecHeight = (format.decodedHeight.takeIf { it > 0 } ?: format.height)
-            .coerceAtLeast(MIN_INITIAL_CODEC_HEIGHT)
+        // F1's UHD HEVC is coded at 3840x2176 (16-pixel aligned) but displays at 3840x2160.
+        // If the codec is configured with the 2160 display height it allocates 2160-row secure
+        // buffers, decodes 2176-row frames, misaligns the memory, and the Hardware Composer
+        // rejects it -- a solid green screen. Force the 16-pixel-aligned 2176 coded height so
+        // the allocation matches the decoded canvas, exactly as the working official-like
+        // direct-SurfaceView path does.
+        val isF1UhdDisplay = format.width == 3840 && format.height == 2160
+        val codecHeight = if (isF1UhdDisplay) {
+            2176
+        } else {
+            (format.decodedHeight.takeIf { it > 0 } ?: format.height)
+                .coerceAtLeast(MIN_INITIAL_CODEC_HEIGHT)
+        }
         val mediaFormat = MediaFormat.createVideoFormat(
             format.sampleMimeType ?: MimeTypes.VIDEO_H265,
             codecWidth.coerceAtLeast(2),
-            codecHeight.coerceAtLeast(2)
+            codecHeight
         ).apply {
-            // These are the only general format hints used by the official bridge. In particular,
-            // do not add csd-*, max-width/max-height, max-input-size, or operating-rate.
             setInteger("rotation-degrees", 0)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (format.frameRate > 0f) setFloat(MediaFormat.KEY_FRAME_RATE, format.frameRate)
+            // Pass the parsed color metadata into the codec config format. Without it the
+            // secure HEVC decoder allocates a default 8-bit Gralloc buffer for Main10 (10-bit)
+            // content, and the protected SurfaceView then renders solid green. The Media3
+            // ColorInfo values are identical to the android.media.MediaFormat color constants
+            // (e.g. BT2020 = 6, HLG = 7, LIMITED = 2), so they pass straight through. Note the
+            // platform key is color-standard; there is no color-space key on MediaFormat.
+            val colorInfo = format.colorInfo
+            if (colorInfo != null && colorInfo.isValid) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, colorInfo.colorSpace)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, colorInfo.colorRange)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, colorInfo.colorTransfer)
+            } else if (isF1UhdDisplay) {
+                // Fallback for the F1 4K tier in case the source format omits colorInfo: the
+                // known HLG / BT.2020 / limited-range values force a 10-bit allocation.
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, C.COLOR_SPACE_BT2020)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, C.COLOR_RANGE_LIMITED)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, C.COLOR_TRANSFER_HLG)
+            }
+            // Match the working official-like direct path's 4K allocation hints: an explicit
+            // 3 MB input buffer and the coded max canvas. Without these the MediaTek secure
+            // decoder can default to a buffer/height that does not match the 3840x2176 Main10
+            // frames, and the protected SurfaceView composites the result as solid green.
+            if (isF1UhdDisplay) {
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 3145728)
+                setInteger(MediaFormat.KEY_MAX_WIDTH, codecWidth)
+                setInteger(MediaFormat.KEY_MAX_HEIGHT, codecHeight)
+            }
         }
 
         try {
@@ -458,6 +503,16 @@ class ClearVrLikeVideoRenderer(
         val input = activeCodec.dequeueInputBuffer(0L)
         if (input < 0) {
             inputBufferUnavailableCount++
+            inputUnavailableStreak++
+            val starvedSinceUs = inputStarvedSinceUs
+            if (starvedSinceUs == null) {
+                inputStarvedSinceUs = SystemClock.uptimeMillis()
+            } else if (
+                inputUnavailableStreak >= STARVED_ENQUEUE_STREAK &&
+                SystemClock.uptimeMillis() - starvedSinceUs >= STARVED_MIN_MS
+            ) {
+                resyncAfterInputStarvation()
+            }
             if (inputBufferUnavailableCount <= 3L || inputBufferUnavailableCount % 120L == 0L) {
                 Log.i(
                     TAG,
@@ -503,6 +558,8 @@ class ClearVrLikeVideoRenderer(
             activeCodec.queueInputBuffer(input, 0, size, buffer.timeUs, flags)
         }
         queuedSampleCount++
+        inputUnavailableStreak = 0L
+        inputStarvedSinceUs = null
         if (queuedSampleCount <= 3L || queuedSampleCount % 120L == 0L) {
             Log.i(TAG, "Queued sample #$queuedSampleCount pts=${buffer.timeUs} size=$size")
         }
@@ -534,22 +591,28 @@ class ClearVrLikeVideoRenderer(
                         outputEnded = true
                         return
                     }
-                    val nowNs = System.nanoTime()
+                    val nowUs = SystemClock.uptimeMillis()
                     val anchorPtsUs = renderPtsAnchorUs ?: outputInfo.presentationTimeUs.also {
                         renderPtsAnchorUs = it
-                        renderTimeAnchorNs = nowNs
+                        renderTimeAnchorUs = nowUs
                         Log.i(TAG, "Anchored render clock pts=$it positionUs=$positionUs")
                     }
                     val relativeUs = outputInfo.presentationTimeUs - anchorPtsUs
-                    val releaseNs = if (relativeUs <= 0L) {
-                        nowNs
+                    // releaseOutputBuffer(index, presentationTimeUs) expects MICROSECONDS on
+                    // the surface presentation clock (CLOCK_MONOTONIC, i.e. uptimeMillis).
+                    // Scheduling in nanoseconds (an earlier version) pushed every frame
+                    // ~1000x into the future: the buffer queue never drained, the decoder
+                    // output stalled, the input backlog grew, and the MediaTek driver
+                    // flushed its pipeline ("Unknown output workId") after a few minutes.
+                    val releaseUs = if (relativeUs <= 0L) {
+                        nowUs
                     } else {
-                        renderTimeAnchorNs + relativeUs * 1_000L
+                        renderTimeAnchorUs + relativeUs
                     }
                     if (surface == null) {
                         activeCodec.releaseOutputBuffer(index, false)
                     } else if (Build.VERSION.SDK_INT >= 21) {
-                        activeCodec.releaseOutputBuffer(index, releaseNs)
+                        activeCodec.releaseOutputBuffer(index, releaseUs)
                         if (!firstFrameLogged) {
                             firstFrameLogged = true
                             Log.i(TAG, "Released first decoded frame pts=${outputInfo.presentationTimeUs}")
@@ -561,6 +624,35 @@ class ClearVrLikeVideoRenderer(
                 else -> return
             }
         }
+    }
+
+    /**
+     * Re-syncs the pipeline when the decoder input has stayed full for long enough that
+     * only the MediaTek driver's own self-flush ("Unknown output workId") could follow.
+     * A clean in-place flush on the same codec instance discards all in-flight work in an
+     * orderly way, keeps the DRM session and secure configuration intact (no reconfigure,
+     * no re-keying), and re-queues the CSD header. The render clock re-anchors on the
+     * first frame released after the flush, so presentation catches the wall clock.
+     */
+    private fun resyncAfterInputStarvation() {
+        val activeCodec = codec ?: return
+        val starvedMs = inputStarvedSinceUs?.let { SystemClock.uptimeMillis() - it } ?: 0L
+        val streak = inputUnavailableStreak
+        inputUnavailableStreak = 0L
+        inputStarvedSinceUs = null
+        headerQueued = false
+        renderPtsAnchorUs = null
+        renderTimeAnchorUs = 0L
+        try {
+            activeCodec.flush()
+        } catch (e: Exception) {
+            Log.w(TAG, "Resync flush failed", e)
+        }
+        Log.w(
+            TAG,
+            "Input starved: $streak consecutive enqueues over ${starvedMs}ms; flushed codec in place " +
+                "queuedSamples=$queuedSampleCount renderCalls=$renderCallCount"
+        )
     }
 
     private fun releaseCodec() {
@@ -578,7 +670,9 @@ class ClearVrLikeVideoRenderer(
         inputBufferUnavailableCount = 0L
         lastOutputFormat = null
         renderPtsAnchorUs = null
-        renderTimeAnchorNs = 0L
+        renderTimeAnchorUs = 0L
+        inputUnavailableStreak = 0L
+        inputStarvedSinceUs = null
     }
 
     private fun requiresReconfigure(old: Format, new: Format): Boolean {
@@ -614,5 +708,11 @@ class ClearVrLikeVideoRenderer(
         private const val MIN_INITIAL_CODEC_HEIGHT = 544
         private const val MAX_INPUTS_PER_RENDER = 4
         private const val MAX_OUTPUTS_PER_RENDER = 8
+        // Input-starvation resync thresholds: the codec input stays full only while its
+        // output cannot drain. At 60 renders/s the streak climbs ~480/s, so 240 means the
+        // jam has been solid for well over a second; the 5 s wall-clock floor additionally
+        // absorbs brief hiccups (surface rebind, ladder reconfigure) that are legitimate.
+        private const val STARVED_ENQUEUE_STREAK = 240L
+        private const val STARVED_MIN_MS = 5000L
     }
 }

@@ -1,7 +1,6 @@
 package fr.groggy.racecontrol.tv.ui.channel.playback
 
-import fr.groggy.racecontrol.tv.BuildConfig
-
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -12,7 +11,6 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.annotation.StringRes
-import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.commit
 import androidx.lifecycle.lifecycleScope
@@ -152,6 +150,18 @@ class ChannelPlaybackActivity : FragmentActivity(R.layout.activity_channel_playb
                 window.attributes = layoutParams
                 android.util.Log.i("ChannelPlaybackActivity", "Forcing preferred display mode to ${bestMode.physicalWidth}x${bestMode.physicalHeight}@${bestMode.refreshRate}Hz (modeId=${bestMode.modeId})")
             }
+
+            // The physical display is now 4K, but the app's logical canvas is still 1080p
+            // (density 320 = 2x, pinned by the TV firmware). A 4K secure buffer (3840x2176)
+            // composited into a 1080p surface causes a green screen on the MediaTek secure
+            // composer. Force the app density to 160 (1x) so the logical canvas (and the video
+            // surface) is 3840x2160, matching the secure buffer.
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                val config = Configuration(resources.configuration)
+                config.densityDpi = 160
+                setOverrideConfiguration(config)
+                android.util.Log.i("ChannelPlaybackActivity", "Forcing app density to 160 (1x) so the logical canvas is 3840x2160")
+            }
         }
     }
 
@@ -229,9 +239,11 @@ class ChannelPlaybackActivity : FragmentActivity(R.layout.activity_channel_playb
                 "preferHdrManifest=$preferHdrManifest"
         )
         try {
+            // Live sessions try the Widevine UHD candidates too (live 4K only exists as Widevine).
+            // The old clear-only special case kept the kirkwood green screen away, but the
+            // ClearVrLikeVideoRenderer fix made the direct 4K decode safe on the streamer.
             var viewing = viewingService.getViewing(
-                channelId, contentId, streamType, preferHdrManifest,
-                clearUhdOnly = ChannelPlaybackFragment.findIsLiveSession(this) && !BuildConfig.LIVE_WIDEVINE_UHD_TEST
+                channelId, contentId, streamType, preferHdrManifest
             )
             Log.i(
                 TAG,
@@ -578,9 +590,9 @@ class ChannelPlaybackActivity : FragmentActivity(R.layout.activity_channel_playb
             "SDR_UHD_DASH"
         )
         val platforms = listOf(
-            Triple("3.0", "BIG_SCREEN_HLS", "player_bm"),
-            Triple("3.0", "BIG_SCREEN_DASH", "player_bm"),
-            Triple("3.0", "WEB_DASH", "player_bm")
+            Triple("3.0", "BIG_SCREEN_HLS", "player_tm"),
+            Triple("3.0", "BIG_SCREEN_DASH", "player_tm"),
+            Triple("3.0", "WEB_DASH", "player_tm")
         )
 
         val variants = buildList {
@@ -779,7 +791,8 @@ class ChannelPlaybackActivity : FragmentActivity(R.layout.activity_channel_playb
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
                 try {
-                    // Use AppCompat AlertDialog
+                    // Platform (not AppCompat) AlertDialog: this activity is a FragmentActivity
+                    // with a Theme.Leanback theme, so the AppCompat builder would throw.
                     AlertDialog.Builder(this)
                         .setMessage(errorMessage)
                         .setPositiveButton(android.R.string.ok) { dialog, _ ->

@@ -6,7 +6,7 @@ import okhttp3.Response
 import java.util.UUID
 
 /**
- * The identity the official F1TV Android TV app (30450003) presents to the F1 API, reconstructed
+ * The identity the official F1TV Android TV app (30510001) presents to the F1 API, reconstructed
  * from the decompiled app: the okhttp User-Agent (the app sets no custom one), a fresh
  * per-request correlation id, a stable per-process session id, the in-memory cookie store, and
  * the device-info header. The F1 servers use these to distinguish a real app client from an

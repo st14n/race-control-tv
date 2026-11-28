@@ -6,6 +6,7 @@ import com.auth0.android.jwt.JWT
 import com.squareup.moshi.Moshi
 import fr.groggy.racecontrol.tv.core.settings.Settings
 import fr.groggy.racecontrol.tv.f1tv.F1TvEntitlementResponse
+import fr.groggy.racecontrol.tv.f1tv.F1TvTmeManifest
 import fr.groggy.racecontrol.tv.f1tv.F1TvViewing
 import fr.groggy.racecontrol.tv.f1tv.F1TvViewingResponse
 import fr.groggy.racecontrol.tv.utils.DeviceInfo
@@ -26,18 +27,26 @@ class F1Client @Inject constructor(
     @Volatile private var streamTypeProbeDone = false
 
     /**
-     * Diagnostic (-Pf1.liveWidevineUhdTest): asks F1 for every stream type name the official app knows, on
-     * several platforms and both player identities, and checks what each manifest really is. Logs no URLs
-     * or tokens: only the type F1 answered with, DRM, HTTP status, encryption and the largest picture.
+     * Diagnostic (-Pf1.liveWidevineUhdTest): asks F1 for the stream types that decide the live 4K path
+     * and checks what each manifest really is. Logs no URLs or tokens: only the type F1 answered with,
+     * DRM, HTTP status, encryption and the largest picture.
+     *
+     * The full 21-name matrix was mapped on 2026-11-20 (live 4K exists only as Widevine
+     * HDR_UHD_CMAFWV / HDR_UHD_DASHWV; clear UHD types 403 at the CDN; the other names are 1080 or
+     * unknown), so the probe now only re-checks the names that can change the decision: the default
+     * (no override), the two 4K Widevine types and the clear 4K type (watching the CDN 403 gate).
+     * It runs on the official app's route only (BIG_SCREEN_HLS, player_tm); the 2026-11-20 run showed
+     * both player identities get the same offers.
      */
     private suspend fun probeStreamTypes(channelId: String?, contentId: String, token: JWT, entitlementToken: String?) {
         val names = listOf(
-            null, "MULTICMAF", "MULTICMAFWV",
-            "HDR_UHD_CMAFWV", "HDR_UHD_DASHWV", "SDR_HD_DASHWV"
+            null,
+            "HDR_UHD_DASHWV",
+            "HDR_UHD_CMAFWV",
+            "HDR_UHD_CMAF"
         )
         val routes = listOf(
-            Triple(PLAY_API_V3, TV_PLATFORM, TILED_MEDIA_PLAYER),
-            Triple(PLAY_API_V3, TV_PLATFORM, BITMOVIN_PLAYER)
+            Triple(PLAY_API_V3, TV_PLATFORM, TILED_MEDIA_PLAYER)
         )
         for ((api, platform, player) in routes) for (name in names) {
             val tag = "PROBE $platform/$player override=${name ?: "-"}"
@@ -109,7 +118,6 @@ class F1Client @Inject constructor(
         const val PLAY_API_V3 = "3.0"
         private const val TV_PLATFORM = "BIG_SCREEN_HLS"
         private const val TILED_MEDIA_PLAYER = "player_tm"
-        private const val BITMOVIN_PLAYER = "player_bm"
         private const val PLAY_URL = "https://f1tv.formula1.com/%s/R/ENG/%s/ALL/CONTENT/PLAY?contentId=%s&player=%s"
         private const val ENTITLEMENT_URL = "https://f1tv.formula1.com/2.0/R/ENG/BIG_SCREEN_HLS/ALL/USER/ENTITLEMENT"
         private const val CD_DEVICE_TYPE = "49"
@@ -128,6 +136,7 @@ class F1Client @Inject constructor(
 
     private val viewingResponseJsonAdapter = moshi.adapter(F1TvViewingResponse::class.java)
     private val entitlementResponseJsonAdapter = moshi.adapter(F1TvEntitlementResponse::class.java)
+    private val tmeManifestJsonAdapter = moshi.adapter(F1TvTmeManifest::class.java)
 
     @Volatile
     private var cachedEntitlementToken: String? = null
@@ -214,12 +223,7 @@ class F1Client @Inject constructor(
                         )
                     }
 
-                    val manifestUrl = response.resultObj.url.orEmpty().ifBlank {
-                        selectTmeFeedUrl(
-                            tme = response.resultObj.tme,
-                            channelId = response.resultObj.channelId ?: channelId
-                        ).orEmpty()
-                    }
+                    val manifestUrl = resolveManifestUrl(response, token, channelId, entitlementToken).orEmpty()
                     if (manifestUrl.isBlank()) {
                         throw UnsupportedOperationException(
                             "Content play returned no manifest URL for ExoPlayer " +
@@ -228,12 +232,13 @@ class F1Client @Inject constructor(
                         )
                     }
 
-                    val selectedTmeFeed = response.resultObj.url.isNullOrBlank() && response.resultObj.tme != null
+                    val selectedTmeFeed = manifestUrl.isNotBlank() && manifestUrl != response.resultObj.url.orEmpty()
                     if (selectedTmeFeed) {
                         Log.i(
                             TAG,
                             "Selected channel feed from TME response " +
-                                "streamType=${response.resultObj.streamType} channelId=${response.resultObj.channelId ?: channelId}"
+                                "streamType=${response.resultObj.streamType} channelId=${response.resultObj.channelId ?: channelId} " +
+                                "feedUrl=$manifestUrl"
                         )
                     }
 
@@ -351,6 +356,101 @@ class F1Client @Inject constructor(
     }
 
     /**
+     * Resolve a viewing response to a manifest URL ExoPlayer can play.
+     *
+     * A plain top-level `url` is used as-is. The Tiled Media player (player_tm)
+     * instead answers with an endpoint that itself returns a catalog of signed
+     * feed manifests (a TME manifest); that endpoint is fetched here — it needs
+     * the entitlement token — and the feed for the requested channel is
+     * selected, so ExoPlayer receives a real DASH/HLS manifest rather than the
+     * JSON catalog. A top-level url-less answer carrying an inline TME catalog
+     * is handled as a fallback.
+     *
+     * @return the resolved manifest URL, or null when nothing usable was found.
+     */
+    private suspend fun resolveManifestUrl(
+        response: F1TvViewingResponse,
+        token: JWT,
+        channelId: String?,
+        entitlementToken: String?
+    ): String? {
+        val directUrl = response.resultObj.url.orEmpty()
+        return when {
+            directUrl.contains("/TMEMANIFEST/") -> {
+                val manifest = fetchTmeCatalog(
+                    tmeUrl = directUrl,
+                    token = token,
+                    entitlementToken = response.resultObj.entitlementToken ?: entitlementToken
+                )
+                selectTmeFeed(manifest, response.resultObj.channelId ?: channelId)?.url
+            }
+            directUrl.isNotBlank() -> directUrl
+            else -> selectTmeFeedUrl(
+                tme = response.resultObj.tme,
+                channelId = response.resultObj.channelId ?: channelId
+            )
+        }
+    }
+
+    /**
+     * The TME manifest endpoint (the player_tm PLAY answer) requires the
+     * entitlement token, unlike the feed manifests it lists. Fetch it and
+     * return the parsed catalog of feeds, or null when it cannot be fetched or
+     * parsed.
+     */
+    private suspend fun fetchTmeCatalog(
+        tmeUrl: String,
+        token: JWT,
+        entitlementToken: String?
+    ): F1TvTmeManifest? {
+        return try {
+            val request = Request.Builder()
+                .url(tmeUrl)
+                .get()
+                .withF1Identity()
+                .header("ascendonToken", token.toString())
+                .header("entitlementToken", entitlementToken.orEmpty())
+                .header("CD-DeviceType", CD_DEVICE_TYPE)
+                .build()
+            val http = request.execute(httpClient)
+            F1Identity.recordCookies(http)
+            if (!http.isSuccessful) {
+                Log.w(TAG, "TME catalog request failed with status ${http.code} for the player_tm manifest")
+                null
+            } else {
+                val manifest = http.parseJsonBody(tmeManifestJsonAdapter)
+                Log.i(
+                    TAG,
+                    "Fetched TME catalog with ${manifest?.feeds?.size ?: 0} feeds " +
+                        "for contentId=${manifest?.metadata?.contentId} player_tm manifest"
+                )
+                manifest
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to fetch TME catalog: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Select the feed a TME catalog serves for the requested channel. A feed
+     * that matches the requested channel wins; otherwise the main feeds (no
+     * `optionality`) are preferred over the optional overlay feeds (driver
+     * cam, data, car cams).
+     */
+    private fun selectTmeFeed(
+        manifest: F1TvTmeManifest?,
+        channelId: String?
+    ): F1TvTmeManifest.Feed? {
+        val feeds = manifest?.feeds ?: return null
+        val requestedChannel = channelId?.toLongOrNull()
+        return feeds.asSequence()
+            .firstOrNull { requestedChannel != null && it.metadata?.channelId == requestedChannel }
+            ?: feeds.asSequence().firstOrNull { it.optionality == null }
+            ?: feeds.firstOrNull()
+    }
+
+    /**
      * TME responses contain a catalog of signed feed manifests rather than a
      * single `url`. Select the feed for the requested channel and leave the
      * actual demux/decrypt/render implementation to this app.
@@ -423,7 +523,9 @@ class F1Client @Inject constructor(
             )
 
             if (response.resultCode.uppercase() != "OK") return null
-            val manifestUrl = response.resultObj.url.orEmpty()
+            // The Tiled Media player (player_tm) answers with a TME feed catalog endpoint instead of a
+            // top-level url; resolve the channel feed the same way the main path does.
+            val manifestUrl = resolveManifestUrl(response, token, channelId, entitlementToken).orEmpty()
             if (manifestUrl.isBlank()) return null
 
             F1TvViewing(
@@ -453,27 +555,27 @@ class F1Client @Inject constructor(
     ): List<PlayRequestCandidate> {
         val standardCandidates = when (streamType) {
             Settings.StreamType.DASH -> listOf(
-                PlayRequestCandidate(PLAY_API_V3, TV_PLATFORM, DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_bitmovin"),
-                PlayRequestCandidate(PLAY_API_V3, "WEB_DASH", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_web_dash"),
-                PlayRequestCandidate(PLAY_API_V3, "WEB_HLS", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_web_hls"),
-                PlayRequestCandidate(PLAY_API_V2, "BIG_SCREEN_DASH", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_dash_v2"),
-                PlayRequestCandidate(PLAY_API_V2, "WEB_DASH", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_web_dash_v2"),
-                PlayRequestCandidate(PLAY_API_V2, TV_PLATFORM, DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_hls_v2")
+                PlayRequestCandidate(PLAY_API_V3, TV_PLATFORM, DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_tme"),
+                PlayRequestCandidate(PLAY_API_V3, "WEB_DASH", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_web_dash"),
+                PlayRequestCandidate(PLAY_API_V3, "WEB_HLS", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_web_hls"),
+                PlayRequestCandidate(PLAY_API_V2, "BIG_SCREEN_DASH", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_dash_v2"),
+                PlayRequestCandidate(PLAY_API_V2, "WEB_DASH", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_web_dash_v2"),
+                PlayRequestCandidate(PLAY_API_V2, TV_PLATFORM, DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_hls_v2")
             )
             Settings.StreamType.DASH_HLS -> listOf(
-                PlayRequestCandidate(PLAY_API_V3, TV_PLATFORM, DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_bitmovin"),
-                PlayRequestCandidate(PLAY_API_V3, "WEB_HLS", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_web_hls"),
-                PlayRequestCandidate(PLAY_API_V3, "WEB_DASH", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_web_dash"),
-                PlayRequestCandidate(PLAY_API_V2, "WEB_DASH", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_web_dash_v2"),
-                PlayRequestCandidate(PLAY_API_V2, "BIG_SCREEN_DASH", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_dash_v2"),
-                PlayRequestCandidate(PLAY_API_V2, TV_PLATFORM, DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_hls_v2")
+                PlayRequestCandidate(PLAY_API_V3, TV_PLATFORM, DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_tme"),
+                PlayRequestCandidate(PLAY_API_V3, "WEB_HLS", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_web_hls"),
+                PlayRequestCandidate(PLAY_API_V3, "WEB_DASH", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_web_dash"),
+                PlayRequestCandidate(PLAY_API_V2, "WEB_DASH", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_web_dash_v2"),
+                PlayRequestCandidate(PLAY_API_V2, "BIG_SCREEN_DASH", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_dash_v2"),
+                PlayRequestCandidate(PLAY_API_V2, TV_PLATFORM, DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_hls_v2")
             )
             Settings.StreamType.HLS -> listOf(
                 // Regular Android TV BIG_SCREEN_HLS can currently return SDR_HD_DASHWV_SINGLE.
                 // For explicit HLS fallback/companion audio requests, prefer WEB_HLS first.
-                PlayRequestCandidate(PLAY_API_V3, "WEB_HLS", DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_web_hls"),
-                PlayRequestCandidate(PLAY_API_V3, TV_PLATFORM, DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_bitmovin"),
-                PlayRequestCandidate(PLAY_API_V2, TV_PLATFORM, DeviceInfo.f1DeviceInfo, BITMOVIN_PLAYER, "android_tv_hls_v2")
+                PlayRequestCandidate(PLAY_API_V3, "WEB_HLS", DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_web_hls"),
+                PlayRequestCandidate(PLAY_API_V3, TV_PLATFORM, DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_tme"),
+                PlayRequestCandidate(PLAY_API_V2, TV_PLATFORM, DeviceInfo.f1DeviceInfo, TILED_MEDIA_PLAYER, "android_tv_hls_v2")
             )
         }
 
@@ -486,7 +588,7 @@ class F1Client @Inject constructor(
                 PLAY_API_V3,
                 TV_PLATFORM,
                 DeviceInfo.f1DeviceInfo,
-                BITMOVIN_PLAYER,
+                TILED_MEDIA_PLAYER,
                 "android_tv_clear_$overrideStreamType",
                 overrideStreamType
             )
@@ -498,15 +600,15 @@ class F1Client @Inject constructor(
                     PLAY_API_V3,
                     TV_PLATFORM,
                     DeviceInfo.f1DeviceInfo,
-                    BITMOVIN_PLAYER,
-                    "android_tv_bitmovin_$overrideStreamType",
+                    TILED_MEDIA_PLAYER,
+                    "android_tv_tme_$overrideStreamType",
                     overrideStreamType
                 ),
                 PlayRequestCandidate(
                     PLAY_API_V3,
                     "WEB_HLS",
                     DeviceInfo.f1DeviceInfo,
-                    BITMOVIN_PLAYER,
+                    TILED_MEDIA_PLAYER,
                     "android_tv_web_hls_$overrideStreamType",
                     overrideStreamType
                 ),
@@ -514,7 +616,7 @@ class F1Client @Inject constructor(
                     PLAY_API_V3,
                     "WEB_DASH",
                     DeviceInfo.f1DeviceInfo,
-                    BITMOVIN_PLAYER,
+                    TILED_MEDIA_PLAYER,
                     "android_tv_web_dash_$overrideStreamType",
                     overrideStreamType
                 )

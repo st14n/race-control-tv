@@ -12,8 +12,31 @@ import fr.groggy.racecontrol.tv.utils.DeviceInfo
 object MediaSourceItemFactory {
 
     private const val TAG = "MediaSourceItemFactory"
-    // DIAGNOSTIC (2026-08-23): see licenceUri resolution below. Off by default.
-    private const val FORCE_PLAIN_WIDEVINE_LICENCE_ENDPOINT = false
+
+    /**
+     * F1's 2.0 ".../CONTENT/LA/widevine" licence endpoint answers 500 (ACN_1006) for live
+     * content. Both the 1080 companion audio and the standard 1080 fallback get their laURL
+     * from the 2.0 API (the 3.0 no-override PLAY fails with ACN_2008 on live), so the broken
+     * endpoint kills every Widevine source in the merged player. The 3.0 "widevine_l1"
+     * endpoint serves the same content keys (a licence is per contentId) and works, so every
+     * F1 licence URL is normalised to it. The query (contentId, player) is preserved.
+     */
+    private fun normalizeF1WidevineLaUrl(laURL: String): String {
+        if (!laURL.startsWith("https://f1tv.formula1.com/")) return laURL
+        val uri = runCatching { Uri.parse(laURL) }.getOrNull() ?: return laURL
+        val path = uri.path ?: return laURL
+        if (!Regex("^/\\d\\.\\d/R/ENG/[^/]+/ALL/CONTENT/LA/widevine(_l1)?$").containsMatchIn(path)) {
+            return laURL
+        }
+        val query = uri.encodedQuery?.takeIf { it.isNotBlank() }
+        val normalized =
+            "https://f1tv.formula1.com/3.0/R/ENG/BIG_SCREEN_HLS/ALL/CONTENT/LA/widevine_l1" +
+                (if (query != null) "?$query" else "")
+        if (normalized != laURL) {
+            Log.i(TAG, "Normalising licence endpoint to 3.0 widevine_l1: $laURL -> $normalized")
+        }
+        return normalized
+    }
 
     /** Build a DRM-enabled [MediaItem] for the main video stream. */
     fun newMediaItem(viewing: F1TvViewing): MediaItem {
@@ -72,22 +95,7 @@ object MediaSourceItemFactory {
         if (entitlementtoken.isNotBlank()) {
             val licenseUri: Uri? = when {
                 !laURL.isNullOrBlank() -> {
-                    // DIAGNOSTIC (2026-08-23): F1 hands our Android-TV client the
-                    // ".../CONTENT/LA/widevine_l1" licence endpoint for UHD/HDR, while a
-                    // captured browser/player_tm session for the same content uses the
-                    // plain ".../CONTENT/LA/widevine" endpoint. A different endpoint can
-                    // mean a different issued licence policy (security level, output
-                    // protection, decrypt handling) for byte-identical content -- the one
-                    // layer this investigation has never been able to observe or vary.
-                    // This forces the plain endpoint to see whether the resulting licence
-                    // changes how OEMCrypto handles cbcs+HEVC.
-                    val effectiveLaUrl = if (FORCE_PLAIN_WIDEVINE_LICENCE_ENDPOINT) {
-                        laURL.replace("/LA/widevine_l1", "/LA/widevine").also {
-                            if (it != laURL) Log.i(TAG, "DIAGNOSTIC: rewrote licence endpoint widevine_l1 -> widevine")
-                        }
-                    } else {
-                        laURL
-                    }
+                    val effectiveLaUrl = normalizeF1WidevineLaUrl(laURL)
                     Log.i(TAG, "Using laURL from API: $effectiveLaUrl")
                     runCatching { Uri.parse(effectiveLaUrl) }.onFailure {
                         Log.e(TAG, "Failed to parse laURL: $effectiveLaUrl", it)
