@@ -47,6 +47,8 @@ diagnostics/
 *.zip
 # *.json
 *.txt
+# CMake build scripts are source (the native probe does not build without it)
+!CMakeLists.txt
 *.jar
 *.mp4
 *.m3u8
