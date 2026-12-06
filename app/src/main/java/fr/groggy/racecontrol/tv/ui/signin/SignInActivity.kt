@@ -120,6 +120,9 @@ import android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
 import android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
@@ -313,11 +316,20 @@ class SignInActivity : ComponentActivity() {
         private const val AUTO_FILL_RETRY_DELAY_MS = 2_000L
         private const val AUTO_FILL_RETRY_ATTEMPTS = 6
         private const val MAX_STALLED_LOGIN_RESTARTS = 1
+        // Counted from the click on "Sign in": F1's sign-in server regularly takes 8-12 s to answer (seen 2026-12-06),
+        // so a shorter wait threw away logins that were about to succeed
+        private const val STALLED_LOGIN_TIMEOUT_MS = 30_000L
+        // A page that doesn't load at all (no network yet right after the TV wakes up, an F1 server error)
+        private const val LOAD_ERROR_RETRY_DELAY_MS = 3_000L
+        private const val MAX_LOAD_ERROR_RETRIES = 20
+        // After a silent re-auth that didn't finish, don't start another one as soon as the home screen shows again
+        private const val FAILED_REAUTH_RETRY_DELAY_MS = 15L * 60 * 1000
         private const val EXTRA_FRESH_LOGIN = "fresh_login"
         // A cookie token closer to expiry than this triggers a full login instead of being reused
         private const val MIN_TOKEN_REMAINING_VALIDITY_MS = 24L * 60 * 60 * 1000
-        // Homepage + sign-in link + consent + login page + redirect back can take a while on a TV
-        private const val SILENT_REAUTH_TIMEOUT_MS = 60_000L
+        // Homepage + sign-in link + consent + login page + a slow sign-in server + redirect back, plus room for
+        // one restart of a stalled login
+        private const val SILENT_REAUTH_TIMEOUT_MS = 120_000L
 
         fun intent(context: Context) = Intent(context, SignInActivity::class.java)
 
@@ -353,6 +365,10 @@ class SignInActivity : ComponentActivity() {
     // Counts page loads, so a login page that never moves on after the auto-fill can be detected
     private var pageStarts = 0
     private var stalledLoginRestarts = 0
+    private var pendingStallCheck: Job? = null
+    // Set when the page being loaded failed (network error, F1 server error); its onPageFinished is an error page
+    private var mainFrameLoadFailed = false
+    private var loadErrorRetries = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         Log.d(TAG, "onCreate")
@@ -371,6 +387,8 @@ class SignInActivity : ComponentActivity() {
                 delay(SILENT_REAUTH_TIMEOUT_MS)
                 if (!isFinishing) {
                     Log.w(TAG, "Silent re-auth timed out — proceeding to home")
+                    // The old token is still valid; without this the home screen would start the re-auth again at once
+                    credentialsService.deferReLogin(FAILED_REAUTH_RETRY_DELAY_MS)
                     navigateToHome()
                 }
             }
@@ -390,6 +408,7 @@ class SignInActivity : ComponentActivity() {
         hasResetSession = true
         loginFlowStarted = false
         pendingAutoFillRetry?.cancel()
+        pendingStallCheck?.cancel()
         CookieManager.getInstance().removeAllCookies {
             if (!isFinishing) {
                 Log.d(TAG, "WebView session cleared. Loading F1 TV homepage: $F1TV_URL")
@@ -423,6 +442,12 @@ class SignInActivity : ComponentActivity() {
                     Log.d(TAG, "Credentials saved via JS Interface")
                 }
             }
+
+            /** The auto-fill clicked "Sign in"; from here F1 gets [STALLED_LOGIN_TIMEOUT_MS] to move on. */
+            @JavascriptInterface
+            fun onAutoFillSubmitted() {
+                runOnUiThread { watchForStalledLogin() }
+            }
         }, "Android")
 
         // Only the auto-fill's own status lines; they never contain the login or password
@@ -438,12 +463,32 @@ class SignInActivity : ComponentActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 pageStarts += 1
+                mainFrameLoadFailed = false
                 autoAcceptCookieDialog()
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest, error: WebResourceError) {
+                super.onReceivedError(view, request, error)
+                if (!request.isForMainFrame) return
+                mainFrameLoadFailed = true
+                Log.w(TAG, "Page failed to load: ${error.errorCode} ${error.description} (${request.url.host})")
+            }
+
+            override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest, response: WebResourceResponse) {
+                super.onReceivedHttpError(view, request, response)
+                if (!request.isForMainFrame || response.statusCode < 500) return
+                mainFrameLoadFailed = true
+                Log.w(TAG, "Page failed to load: HTTP ${response.statusCode} (${request.url.host})")
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 Log.d(TAG, "onPageFinished: $url")
+                if (mainFrameLoadFailed) {
+                    retryAfterLoadError()
+                    return
+                }
+                showLoginPageIfHidden()
                 autoAcceptCookieDialog()
 
                 val cookies = CookieManager.getInstance().getCookie(url)
@@ -594,7 +639,6 @@ class SignInActivity : ComponentActivity() {
             )
 
             pendingAutoFillRetry?.cancel()
-            val pageStartsAtFill = pageStarts
             pendingAutoFillRetry = lifecycleScope.launch {
                 repeat(AUTO_FILL_RETRY_ATTEMPTS) { attempt ->
                     delay(AUTO_FILL_RETRY_DELAY_MS)
@@ -613,18 +657,70 @@ class SignInActivity : ComponentActivity() {
                         autoSubmit = true
                     )
                 }
-                // Sometimes F1's login page takes the details but never moves on (seen 2026-11-19: a minute of
-                // nothing, then a fresh attempt worked in seconds). Start the sign-in again instead of waiting.
-                if (!isFinishing && isLoginPage(loginWebView.url) && pageStarts == pageStartsAtFill &&
-                    stalledLoginRestarts < MAX_STALLED_LOGIN_RESTARTS
-                ) {
-                    stalledLoginRestarts += 1
-                    Log.w(TAG, "Login page did not move on after auto-fill; starting the sign-in again (restart $stalledLoginRestarts)")
-                    loginFlowStarted = false
-                    loginWebView.loadUrl(F1TV_URL)
-                }
             }
         }
+    }
+
+    /**
+     * Sometimes F1's login page takes the details but never moves on (seen 2026-11-19: a minute of nothing, then a
+     * fresh attempt worked in seconds), so the sign-in is started again. Only once F1 has had a fair chance: the
+     * wait starts at the click, and any page load after the click means the login is moving.
+     */
+    private fun watchForStalledLogin() {
+        if (isFinishing) return
+        pendingStallCheck?.cancel()
+        val pageStartsAtSubmit = pageStarts
+        pendingStallCheck = lifecycleScope.launch {
+            delay(STALLED_LOGIN_TIMEOUT_MS)
+            if (!isFinishing && isLoginPage(loginWebView.url) && pageStarts == pageStartsAtSubmit &&
+                stalledLoginRestarts < MAX_STALLED_LOGIN_RESTARTS
+            ) {
+                stalledLoginRestarts += 1
+                Log.w(TAG, "Login page did not move on ${STALLED_LOGIN_TIMEOUT_MS / 1000} s after the sign-in click; starting the sign-in again (restart $stalledLoginRestarts)")
+                pendingAutoFillRetry?.cancel()
+                loginFlowStarted = false
+                loginWebView.loadUrl(F1TV_URL)
+            }
+        }
+    }
+
+    /**
+     * A page of the login didn't load (the TV's network is often not back yet right after it wakes up, or an F1
+     * server hiccup). Instead of leaving the WebView's error page on screen, cover it and start the sign-in again
+     * from the F1 TV homepage: a reloaded login page would carry an OAuth state F1 no longer accepts.
+     */
+    private fun retryAfterLoadError() {
+        pendingAutoFillRetry?.cancel()
+        pendingStallCheck?.cancel()
+        loginWebView.visibility = View.INVISIBLE
+        reauthOverlay.visibility = View.VISIBLE
+        if (loadErrorRetries >= MAX_LOAD_ERROR_RETRIES) {
+            Log.w(TAG, "Login pages keep failing to load; giving up after $loadErrorRetries retries")
+            if (isSilentReAuth) {
+                credentialsService.deferReLogin(FAILED_REAUTH_RETRY_DELAY_MS)
+                navigateToHome()
+            } else {
+                // Leave the error page visible so it's clear what's wrong
+                loginWebView.visibility = View.VISIBLE
+                reauthOverlay.visibility = View.GONE
+            }
+            return
+        }
+        loadErrorRetries += 1
+        Log.d(TAG, "Starting the sign-in again in ${LOAD_ERROR_RETRY_DELAY_MS / 1000} s (load error retry $loadErrorRetries)")
+        lifecycleScope.launch {
+            delay(LOAD_ERROR_RETRY_DELAY_MS)
+            if (isFinishing) return@launch
+            loginFlowStarted = false
+            loginWebView.loadUrl(F1TV_URL)
+        }
+    }
+
+    /** Undoes [retryAfterLoadError]'s cover once a page loads again (a silent re-auth stays covered). */
+    private fun showLoginPageIfHidden() {
+        if (isSilentReAuth || loginWebView.visibility == View.VISIBLE) return
+        loginWebView.visibility = View.VISIBLE
+        reauthOverlay.visibility = View.GONE
     }
 
     private suspend fun resolveStoredCredentials(): F1Credentials? {
@@ -706,6 +802,11 @@ class SignInActivity : ComponentActivity() {
                         console.log('AutoFill: Clicking login button. attempt=' + attempt);
                         window.__f1AutoFillSubmitted = true;
                         window.__f1AutoFillPending = false;
+                        try {
+                            window.Android.onAutoFillSubmitted();
+                        } catch (error) {
+                            console.log('AutoFill: could not report the click: ' + error);
+                        }
                         form.submit.click();
                         return;
                     }
@@ -903,6 +1004,7 @@ class SignInActivity : ComponentActivity() {
             return
         }
         pendingAutoFillRetry?.cancel()
+        pendingStallCheck?.cancel()
         Log.d(TAG, "Navigating home (isSilentReAuth=$isSilentReAuth isTaskRoot=$isTaskRoot)")
         if (isSilentReAuth && !isTaskRoot) {
             // Something (e.g. HomeActivity) is behind us in the back stack — just go back

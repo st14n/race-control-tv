@@ -85,7 +85,16 @@ class CredentialsService @Inject constructor(
         }
     }
 
+    // In memory only: a fresh app start may try again right away
+    @Volatile private var reLoginDeferredUntil = 0L
+
+    /** After a re-auth that didn't finish while the token still works, wait [delayMs] before the next try. */
+    fun deferReLogin(delayMs: Long) {
+        reLoginDeferredUntil = System.currentTimeMillis() + delayMs
+    }
+
     fun shouldReLogin(): Boolean {
+        if (System.currentTimeMillis() < reLoginDeferredUntil) return false
         val lastLogin = f1CredentialsRepository.getLastLoginTimestamp()
         if (lastLogin == 0L) return true
         return System.currentTimeMillis() - lastLogin >= fr.groggy.racecontrol.tv.BuildConfig.TOKEN_REFRESH_INTERVAL_MS
